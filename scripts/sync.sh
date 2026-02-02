@@ -87,6 +87,64 @@ iso_to_epoch() {
     fi
 }
 
+upload_with_retry() {
+    local filepath="$1"
+    local identifier="$2"
+    local max_attempts=3
+    local attempt=1
+
+    while [ $attempt -le $max_attempts ]; do
+        local response
+        response=$(curl -s -w "\n%{http_code}" -X POST \
+            "${API_BASE_URL}/v1/content" \
+            -H "Authorization: Bearer ${SPARK_API_KEY}" \
+            -F "file=@${filepath}" \
+            -F "codex_id=${CODEX_ID}" \
+            -F "title=${identifier}" 2>&1)
+
+        local http_code=$(echo "$response" | tail -n1)
+        local body=$(echo "$response" | sed '$d')
+
+        if [[ ! "$http_code" =~ ^2[0-9][0-9]$ ]]; then
+            log_warning "Upload failed (HTTP $http_code), attempt $attempt/$max_attempts"
+            attempt=$((attempt + 1))
+            sleep $((attempt * 2))
+            continue
+        fi
+
+        local returned_title=$(echo "$body" | jq -r '.title // empty' 2>/dev/null)
+
+        if [ -z "$returned_title" ]; then
+            log_debug "No title in response, assuming success"
+            return 0
+        fi
+
+        if [ "$returned_title" = "$identifier" ]; then
+            return 0
+        fi
+
+        if [[ "$returned_title" =~ ^dc_[0-9a-f-]+$ ]] || [[ "$returned_title" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]]; then
+            local content_id=$(echo "$body" | jq -r '.id // empty' 2>/dev/null)
+            log_warning "Corrupted title detected ('$returned_title'), deleting and retrying (attempt $attempt/$max_attempts)"
+
+            if [ -n "$content_id" ]; then
+                curl -s -f -X DELETE \
+                    "${API_BASE_URL}/v1/content/${content_id}" \
+                    -H "Authorization: Bearer ${SPARK_API_KEY}" > /dev/null 2>&1 || true
+            fi
+
+            attempt=$((attempt + 1))
+            sleep $((attempt * 2))
+            continue
+        fi
+
+        return 0
+    done
+
+    log_error "Upload failed after $max_attempts attempts: $identifier"
+    return 1
+}
+
 # =============================================================================
 # Step 1: Fetch Codex Inventory
 # =============================================================================
@@ -124,6 +182,7 @@ fetch_codex_inventory() {
         # Debug: show response structure
         log_debug "API response data count: $(echo "$body" | jq '.data | length')"
         log_debug "First item structure: $(echo "$body" | jq -c '.data[0] | keys' 2>/dev/null || echo 'N/A')"
+        log_debug "First 3 items raw: $(echo "$body" | jq -c '.data[:3][] | {id, title, modified_at}' 2>/dev/null || echo 'N/A')"
 
         # Parse response and append to inventory
         # Format: content_id<TAB>title<TAB>modified_at
@@ -431,16 +490,11 @@ execute_sync() {
             log_warning "Failed to delete existing: $identifier (continuing with upload)"
         fi
 
-        # Upload new version
-        if curl -s -f -X POST \
-            "${API_BASE_URL}/v1/content" \
-            -H "Authorization: Bearer ${SPARK_API_KEY}" \
-            -F "file=@${filepath}" \
-            -F "codex_id=${CODEX_ID}" > /dev/null 2>&1; then
+        # Upload new version with retry
+        if upload_with_retry "$filepath" "$identifier"; then
             log_success "Updated: $identifier"
             update_count=$((update_count + 1))
         else
-            log_error "Failed to upload: $identifier"
             errors=$((errors + 1))
         fi
     done < "$TO_UPDATE"
@@ -449,15 +503,10 @@ execute_sync() {
     while IFS=$'\t' read -r identifier filepath local_date; do
         log_info "Adding: $identifier"
 
-        if curl -s -f -X POST \
-            "${API_BASE_URL}/v1/content" \
-            -H "Authorization: Bearer ${SPARK_API_KEY}" \
-            -F "file=@${filepath}" \
-            -F "codex_id=${CODEX_ID}" > /dev/null 2>&1; then
+        if upload_with_retry "$filepath" "$identifier"; then
             log_success "Added: $identifier"
             add_count=$((add_count + 1))
         else
-            log_error "Failed to upload: $identifier"
             errors=$((errors + 1))
         fi
     done < "$TO_ADD"
