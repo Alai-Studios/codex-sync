@@ -87,6 +87,48 @@ iso_to_epoch() {
     fi
 }
 
+# Extract title from MDX YAML frontmatter.
+# Returns the title string, or empty string if not found.
+# Usage: title=$(extract_mdx_title "/path/to/file.mdx")
+extract_mdx_title() {
+    local filepath="$1"
+
+    # Only process .mdx files
+    case "$filepath" in
+        *.mdx) ;;
+        *) echo ""; return ;;
+    esac
+
+    if [ -f "$filepath" ]; then
+        # Extract only the frontmatter block (between --- delimiters)
+        local frontmatter
+        frontmatter=$(sed -n '1{/^---$/!q}; 1,/^---$/{ /^---$/d; p; }' "$filepath")
+
+        if [ -n "$frontmatter" ]; then
+            local title
+            title=$(echo "$frontmatter" | grep -m 1 "^title:" | cut -d':' -f2- | xargs)
+            echo "$title"
+        else
+            echo ""
+        fi
+    else
+        echo ""
+    fi
+}
+
+# Sanitize a string for use as a temp-file suffix in the hashmap pattern.
+# Replaces characters unsafe in filenames with underscores.
+sanitize_key() {
+    local key="$1"
+    local sanitized
+    sanitized=$(printf '%s' "$key" | tr -c 'A-Za-z0-9._-' '_')
+    # Truncate to 200 characters to stay within PATH_MAX limits
+    if [ ${#sanitized} -gt 200 ]; then
+        sanitized="${sanitized:0:200}"
+    fi
+    echo "$sanitized"
+}
+
 upload_with_retry() {
     local filepath="$1"
     local identifier="$2"
@@ -282,7 +324,16 @@ build_local_inventory() {
 
     # Find files and get their git timestamps
     eval "find \"$DIRECTORY\" -type f \( $find_pattern \)" | while read -r filepath; do
-        local identifier=$(basename "$filepath")
+        # For MDX files, use frontmatter title as identifier (matches what backend stores).
+        # For all other files, use basename.
+        local identifier
+        local mdx_title
+        mdx_title=$(extract_mdx_title "$filepath")
+        if [ -n "$mdx_title" ]; then
+            identifier="$mdx_title"
+        else
+            identifier=$(basename "$filepath")
+        fi
 
         # Get last commit timestamp for file (or file mtime if not in git)
         local git_date
@@ -323,18 +374,22 @@ compute_diff() {
     local codex_dates=$(mktemp)
     local local_files=$(mktemp)
 
-    # Parse Codex inventory into lookup files
+    # Parse Codex inventory into lookup files (sanitize keys for safe file paths)
     while IFS=$'\t' read -r content_id title modified_at; do
-        echo "$content_id" >> "${codex_ids}.${title}"
-        echo "$modified_at" >> "${codex_dates}.${title}"
+        local safe_key
+        safe_key=$(sanitize_key "$title")
+        echo "$content_id" >> "${codex_ids}.${safe_key}"
+        echo "$modified_at" >> "${codex_dates}.${safe_key}"
     done < "$CODEX_INVENTORY"
 
     # Process local files
     while IFS=$'\t' read -r identifier filepath local_date; do
         echo "$identifier" >> "$local_files"
 
-        local codex_id_file="${codex_ids}.${identifier}"
-        local codex_date_file="${codex_dates}.${identifier}"
+        local safe_key
+        safe_key=$(sanitize_key "$identifier")
+        local codex_id_file="${codex_ids}.${safe_key}"
+        local codex_date_file="${codex_dates}.${safe_key}"
 
         if [ -f "$codex_id_file" ]; then
             # File exists in Codex - check if update needed
@@ -359,7 +414,7 @@ compute_diff() {
 
     # Find files to delete (in Codex but not locally)
     while IFS=$'\t' read -r content_id title modified_at; do
-        if ! grep -q "^${title}$" "$local_files" 2>/dev/null; then
+        if ! grep -F -x -q "$title" "$local_files" 2>/dev/null; then
             echo -e "${title}\t${content_id}" >> "$TO_DELETE"
         fi
     done < "$CODEX_INVENTORY"
