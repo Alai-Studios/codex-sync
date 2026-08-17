@@ -33,25 +33,27 @@ trap cleanup EXIT
 # Helper Functions
 # =============================================================================
 
+# All logs go to stderr so they never pollute a command-substitution capture
+# (e.g. body=$(api_request ...)); stdout is reserved for real payload.
 log_info() {
-    echo -e "${BLUE}ℹ${NC} $1"
+    echo -e "${BLUE}ℹ${NC} $1" >&2
 }
 
 log_success() {
-    echo -e "${GREEN}✓${NC} $1"
+    echo -e "${GREEN}✓${NC} $1" >&2
 }
 
 log_warning() {
-    echo -e "${YELLOW}⚠${NC} $1"
+    echo -e "${YELLOW}⚠${NC} $1" >&2
 }
 
 log_error() {
-    echo -e "${RED}✗${NC} $1"
+    echo -e "${RED}✗${NC} $1" >&2
 }
 
 log_debug() {
     if [ "${DEBUG:-false}" = "true" ]; then
-        echo -e "${CYAN}[DEBUG]${NC} $1"
+        echo -e "${CYAN}[DEBUG]${NC} $1" >&2
     fi
 }
 
@@ -129,6 +131,102 @@ sanitize_key() {
     echo "$sanitized"
 }
 
+# -----------------------------------------------------------------------------
+# Resilient API request helper
+# -----------------------------------------------------------------------------
+# Retry/backoff tuning (override via env if needed).
+API_MAX_ATTEMPTS="${API_MAX_ATTEMPTS:-5}"   # total tries per request
+API_BACKOFF_BASE="${API_BACKOFF_BASE:-2}"   # base seconds for exponential backoff
+API_BACKOFF_MAX="${API_BACKOFF_MAX:-60}"    # ceiling so we never stall forever
+
+# Populated by api_request with the HTTP status of the final attempt so callers
+# can report it after a failure.
+API_LAST_HTTP_CODE=""
+
+# Decide how long to wait before the next retry.
+# Args: $1 = attempt number (1-based), $2 = Retry-After header value (may be empty)
+# Echoes the number of seconds to sleep.
+compute_backoff_seconds() {
+    local attempt="$1"
+    local retry_after="$2"
+    local seconds
+
+    if [[ "$retry_after" =~ ^[0-9]+$ ]]; then
+        # Server told us exactly how long to wait — trust it over our guess.
+        seconds="$retry_after"
+    else
+        # Exponential backoff: base * 2^(attempt-1), plus 0-1s of jitter so two
+        # concurrent syncs (e.g. staging + prod under one key) don't retry in
+        # lockstep and collide again on the same rate-limit window.
+        seconds=$(( API_BACKOFF_BASE * (2 ** (attempt - 1)) + RANDOM % 2 ))
+    fi
+
+    # Never stall the CI job longer than the ceiling, whatever the source.
+    if [ "$seconds" -gt "$API_BACKOFF_MAX" ]; then
+        seconds="$API_BACKOFF_MAX"
+    fi
+
+    echo "$seconds"
+}
+
+# Perform an authenticated API request, retrying on rate-limit (429) and
+# transient server errors (5xx) with backoff that honors Retry-After.
+#
+# Deliberately does NOT use `curl -f`: we want the response body and status on
+# every outcome, so a 429/5xx becomes a retry (not a silent, body-less abort)
+# and a genuine 4xx surfaces its error payload to the caller.
+#
+# Success (2xx): prints the response body to stdout, returns 0.
+# Failure: prints the last response body to stdout, returns 1, and leaves the
+# final status in $API_LAST_HTTP_CODE.
+#
+# Usage: body=$(api_request -X POST "$url" -H "Content-Type: ..." -d '{...}')
+api_request() {
+    local attempt=1
+    local resp http_code body retry_after sleep_s
+    local headers_file
+    headers_file=$(mktemp)
+
+    while :; do
+        # -D dumps response headers (for Retry-After); trailing line is the code.
+        resp=$(curl -s -w "\n%{http_code}" -D "$headers_file" \
+            -H "Authorization: Bearer ${SPARK_API_KEY}" \
+            "$@" 2>/dev/null)
+        http_code=$(printf '%s\n' "$resp" | tail -n1)
+        body=$(printf '%s\n' "$resp" | sed '$d')
+        API_LAST_HTTP_CODE="$http_code"
+
+        # Success.
+        if [[ "$http_code" =~ ^2[0-9][0-9]$ ]]; then
+            rm -f "$headers_file"
+            printf '%s' "$body"
+            return 0
+        fi
+
+        # Only 429 and 5xx are retryable; a 4xx will never succeed on retry.
+        if [ "$http_code" != "429" ] && [[ ! "$http_code" =~ ^5[0-9][0-9]$ ]]; then
+            log_error "API request failed (HTTP ${http_code}, not retryable)"
+            rm -f "$headers_file"
+            printf '%s' "$body"
+            return 1
+        fi
+
+        if [ "$attempt" -ge "$API_MAX_ATTEMPTS" ]; then
+            log_error "API request failed after ${attempt} attempts (HTTP ${http_code})"
+            rm -f "$headers_file"
+            printf '%s' "$body"
+            return 1
+        fi
+
+        retry_after=$(grep -i '^retry-after:' "$headers_file" | tail -n1 | tr -d '\r' | awk '{print $2}')
+        sleep_s=$(compute_backoff_seconds "$attempt" "$retry_after")
+
+        log_warning "HTTP ${http_code} from API, backing off ${sleep_s}s (attempt ${attempt}/${API_MAX_ATTEMPTS})"
+        sleep "$sleep_s"
+        attempt=$((attempt + 1))
+    done
+}
+
 upload_with_retry() {
     local filepath="$1"
     local identifier="$2"
@@ -136,19 +234,15 @@ upload_with_retry() {
     local attempt=1
 
     while [ $attempt -le $max_attempts ]; do
-        local response
-        response=$(curl -s -w "\n%{http_code}" -X POST \
+        # api_request handles 429/5xx backoff internally; this outer loop only
+        # retries the *semantic* failure of a corrupted title (see below).
+        local body
+        if ! body=$(api_request -X POST \
             "${API_BASE_URL}/v1/content" \
-            -H "Authorization: Bearer ${SPARK_API_KEY}" \
             -F "file=@${filepath}" \
             -F "codex_id=${CODEX_ID}" \
-            -F "title=${identifier}" 2>&1)
-
-        local http_code=$(echo "$response" | tail -n1)
-        local body=$(echo "$response" | sed '$d')
-
-        if [[ ! "$http_code" =~ ^2[0-9][0-9]$ ]]; then
-            log_warning "Upload failed (HTTP $http_code), attempt $attempt/$max_attempts"
+            -F "title=${identifier}"); then
+            log_warning "Upload failed (HTTP ${API_LAST_HTTP_CODE}), attempt $attempt/$max_attempts"
             attempt=$((attempt + 1))
             sleep $((attempt * 2))
             continue
@@ -170,9 +264,8 @@ upload_with_retry() {
             log_warning "Corrupted title detected ('$returned_title'), deleting and retrying (attempt $attempt/$max_attempts)"
 
             if [ -n "$content_id" ]; then
-                curl -s -f -X DELETE \
-                    "${API_BASE_URL}/v1/content/${content_id}" \
-                    -H "Authorization: Bearer ${SPARK_API_KEY}" > /dev/null 2>&1 || true
+                api_request -X DELETE \
+                    "${API_BASE_URL}/v1/content/${content_id}" > /dev/null 2>&1 || true
             fi
 
             attempt=$((attempt + 1))
@@ -202,22 +295,14 @@ fetch_codex_inventory() {
     > "$CODEX_INVENTORY"
 
     while true; do
-        response=$(curl -s -f -w "\n%{http_code}" \
+        # api_request retries 429/5xx with backoff; a hard failure (non-2xx after
+        # retries, or a 4xx) returns non-zero with the body still on stdout.
+        if ! body=$(api_request \
             "${API_BASE_URL}/v1/content/filter" \
-            -H "Authorization: Bearer ${SPARK_API_KEY}" \
             -H "Content-Type: application/json" \
-            -d "{\"codex_id\": \"${CODEX_ID}\", \"page\": ${page}, \"num_items\": ${page_size}}" \
-            2>/dev/null) || {
-                log_error "Failed to fetch Codex inventory"
-                exit 1
-            }
-
-        http_code=$(echo "$response" | tail -n1)
-        body=$(echo "$response" | sed '$d')
-
-        if [ "$http_code" != "200" ]; then
-            log_error "API returned HTTP $http_code"
-            echo "$body"
+            -d "{\"codex_id\": \"${CODEX_ID}\", \"page\": ${page}, \"num_items\": ${page_size}}"); then
+            log_error "Failed to fetch Codex inventory (HTTP ${API_LAST_HTTP_CODE:-unknown})"
+            [ -n "$body" ] && echo "$body"
             exit 1
         fi
 
@@ -510,9 +595,8 @@ execute_sync() {
     if [ "$DELETE_REMOVED" = "true" ]; then
         while IFS=$'\t' read -r title content_id; do
             log_info "Deleting: $title"
-            if curl -s -f -X DELETE \
-                "${API_BASE_URL}/v1/content/${content_id}" \
-                -H "Authorization: Bearer ${SPARK_API_KEY}" > /dev/null 2>&1; then
+            if api_request -X DELETE \
+                "${API_BASE_URL}/v1/content/${content_id}" > /dev/null 2>&1; then
                 log_success "Deleted: $title"
                 delete_count=$((delete_count + 1))
             else
@@ -539,9 +623,8 @@ execute_sync() {
         log_info "Updating: $identifier"
 
         # Delete existing
-        if ! curl -s -f -X DELETE \
-            "${API_BASE_URL}/v1/content/${codex_id}" \
-            -H "Authorization: Bearer ${SPARK_API_KEY}" > /dev/null 2>&1; then
+        if ! api_request -X DELETE \
+            "${API_BASE_URL}/v1/content/${codex_id}" > /dev/null 2>&1; then
             log_warning "Failed to delete existing: $identifier (continuing with upload)"
         fi
 
