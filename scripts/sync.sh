@@ -21,11 +21,13 @@ LOCAL_INVENTORY=$(mktemp)
 TO_ADD=$(mktemp)
 TO_UPDATE=$(mktemp)
 TO_DELETE=$(mktemp)
+TO_CLEAN=$(mktemp)
 UNCHANGED=$(mktemp)
+FAILED_TITLES=$(mktemp)
 
 # Cleanup on exit
 cleanup() {
-    rm -f "$CODEX_INVENTORY" "$LOCAL_INVENTORY" "$TO_ADD" "$TO_UPDATE" "$TO_DELETE" "$UNCHANGED"
+    rm -f "$CODEX_INVENTORY" "$LOCAL_INVENTORY" "$TO_ADD" "$TO_UPDATE" "$TO_DELETE" "$TO_CLEAN" "$UNCHANGED" "$FAILED_TITLES"
 }
 trap cleanup EXIT
 
@@ -74,18 +76,12 @@ build_find_pattern() {
     echo "$pattern"
 }
 
-# Convert ISO date to epoch seconds for comparison
-iso_to_epoch() {
-    local iso_date="$1"
-    if [ -z "$iso_date" ] || [ "$iso_date" = "null" ]; then
-        echo "0"
-        return
-    fi
-    # Handle various ISO formats
-    if command -v gdate &> /dev/null; then
-        gdate -d "$iso_date" +%s 2>/dev/null || echo "0"
+# sha256 of a file's bytes (sha256sum on linux runners, shasum on macos)
+file_sha256() {
+    if command -v sha256sum &> /dev/null; then
+        sha256sum "$1" | cut -d' ' -f1
     else
-        date -d "$iso_date" +%s 2>/dev/null || date -j -f "%Y-%m-%dT%H:%M:%S" "${iso_date%%.*}" +%s 2>/dev/null || echo "0"
+        shasum -a 256 "$1" | cut -d' ' -f1
     fi
 }
 
@@ -116,19 +112,6 @@ extract_mdx_title() {
     else
         echo ""
     fi
-}
-
-# Sanitize a string for use as a temp-file suffix in the hashmap pattern.
-# Replaces characters unsafe in filenames with underscores.
-sanitize_key() {
-    local key="$1"
-    local sanitized
-    sanitized=$(printf '%s' "$key" | tr -c 'A-Za-z0-9._-' '_')
-    # Truncate to 200 characters to stay within PATH_MAX limits
-    if [ ${#sanitized} -gt 200 ]; then
-        sanitized="${sanitized:0:200}"
-    fi
-    echo "$sanitized"
 }
 
 # -----------------------------------------------------------------------------
@@ -230,6 +213,7 @@ api_request() {
 upload_with_retry() {
     local filepath="$1"
     local identifier="$2"
+    local sha="$3"
     local max_attempts=3
     local attempt=1
 
@@ -240,8 +224,9 @@ upload_with_retry() {
         if ! body=$(api_request -X POST \
             "${API_BASE_URL}/v1/content" \
             -F "file=@${filepath}" \
-            -F "codex_id=${CODEX_ID}" \
-            -F "title=${identifier}"); then
+            --form-string "codex_id=${CODEX_ID}" \
+            --form-string "title=${identifier}" \
+            --form-string "document_metadata={\"sha256\": \"${sha}\"}"); then
             log_warning "Upload failed (HTTP ${API_LAST_HTTP_CODE}), attempt $attempt/$max_attempts"
             attempt=$((attempt + 1))
             sleep $((attempt * 2))
@@ -309,12 +294,12 @@ fetch_codex_inventory() {
         # Debug: show response structure
         log_debug "API response data count: $(echo "$body" | jq '.data | length')"
         log_debug "First item structure: $(echo "$body" | jq -c '.data[0] | keys' 2>/dev/null || echo 'N/A')"
-        log_debug "First 3 items raw: $(echo "$body" | jq -c '.data[:3][] | {id, title, modified_at}' 2>/dev/null || echo 'N/A')"
+        log_debug "First 3 items raw: $(echo "$body" | jq -c '.data[:3][] | {id, title, document_metadata}' 2>/dev/null || echo 'N/A')"
 
         # Parse response and append to inventory
-        # Format: content_id<TAB>title<TAB>modified_at
+        # Format: content_id<TAB>title<TAB>sha256 (empty for records uploaded before hashing)
         # Use explicit tab printing to avoid issues with @tsv and special characters
-        echo "$body" | jq -r '.data[] | "\(.id // "")\t\(.title // "")\t\(.modified_at // "")"' >> "$CODEX_INVENTORY"
+        echo "$body" | jq -r '.data[] | "\(.id // "")\t\(.title // "")\t\(.document_metadata | if type == "object" then .sha256 // "" else "" end)"' >> "$CODEX_INVENTORY"
 
         log_debug "Sample parsed line: $(head -1 "$CODEX_INVENTORY" | cat -A 2>/dev/null || echo 'empty')"
 
@@ -407,7 +392,7 @@ build_local_inventory() {
     # Clear inventory file
     > "$LOCAL_INVENTORY"
 
-    # Find files and get their git timestamps
+    # Find files and hash their content
     eval "find \"$DIRECTORY\" -type f \( $find_pattern \)" | while read -r filepath; do
         # For MDX files, use frontmatter title as identifier (matches what backend stores).
         # For all other files, use basename.
@@ -420,21 +405,13 @@ build_local_inventory() {
             identifier=$(basename "$filepath")
         fi
 
-        # Get last commit timestamp for file (or file mtime if not in git)
-        local git_date
-        git_date=$(git log -1 --format="%cI" -- "$filepath" 2>/dev/null) || true
+        # content hash, not git dates: generated docs have no git history, so a
+        # date compare re-uploaded them on every run
+        local sha
+        sha=$(file_sha256 "$filepath")
 
-        if [ -z "$git_date" ]; then
-            # Fallback to file modification time
-            if [[ "$OSTYPE" == "darwin"* ]]; then
-                git_date=$(stat -f "%Sm" -t "%Y-%m-%dT%H:%M:%S" "$filepath")
-            else
-                git_date=$(stat -c "%y" "$filepath" | cut -d'.' -f1 | tr ' ' 'T')
-            fi
-        fi
-
-        # Format: identifier<TAB>filepath<TAB>modified_at
-        echo -e "${identifier}\t${filepath}\t${git_date}"
+        # Format: identifier<TAB>filepath<TAB>sha256
+        printf '%s\t%s\t%s\n' "$identifier" "$filepath" "$sha"
     done > "$LOCAL_INVENTORY"
 
     local local_count=$(wc -l < "$LOCAL_INVENTORY" | xargs)
@@ -448,64 +425,46 @@ build_local_inventory() {
 compute_diff() {
     log_info "Computing diff..."
 
-    # Clear diff files
-    > "$TO_ADD"
-    > "$TO_UPDATE"
-    > "$TO_DELETE"
-    > "$UNCHANGED"
+    # one pass in jq, keyed on (title, sha256). a codex record is kept only when
+    # a local file with the same title and content claims it; every other record
+    # is either an old version of a local title ("stale") or a title that no
+    # longer exists locally ("removed"). this also clears duplicate records left
+    # by earlier runs, and two local files sharing a title each keep their own.
+    local diff
+    diff=$(jq -n \
+        --rawfile local_tsv "$LOCAL_INVENTORY" \
+        --rawfile codex_tsv "$CODEX_INVENTORY" '
+        def rows($tsv): $tsv | split("\n") | map(select(length > 0) | split("\t"));
+        def key: .title + "\t" + .sha;
 
-    # Build associative arrays (using temp files for bash 3 compatibility)
-    local codex_ids=$(mktemp)
-    local codex_dates=$(mktemp)
-    local local_files=$(mktemp)
+        [rows($local_tsv)[] | {title: .[0], path: .[1], sha: .[2]}] as $local
+        | [rows($codex_tsv)[] | {id: .[0], title: .[1], sha: (.[2] // "")}] as $codex
+        | ($codex | group_by(key) | map({key: (.[0] | key), value: map(.id)}) | from_entries) as $ids_by_key
+        | ($codex | map({key: .title, value: true}) | from_entries) as $codex_titles
+        | ($local | map({key: .title, value: true}) | from_entries) as $local_titles
+        | reduce $local[] as $f ({claimed: {}, used: {}, add: [], update: [], unchanged: []};
+            ($f | key) as $k
+            | (.used[$k] // 0) as $n
+            | ($ids_by_key[$k] // [])[$n] as $id
+            | if $id != null then
+                .used[$k] = $n + 1 | .claimed[$id] = true | .unchanged += [$f + {id: $id}]
+              elif $codex_titles[$f.title] then .update += [$f]
+              else .add += [$f] end)
+        | . as $r
+        | [$codex[] | select($r.claimed[.id] | not)] as $unclaimed
+        | {
+            add: $r.add,
+            update: $r.update,
+            unchanged: $r.unchanged,
+            stale: [$unclaimed[] | select($local_titles[.title])],
+            removed: [$unclaimed[] | select($local_titles[.title] | not)]
+          }')
 
-    # Parse Codex inventory into lookup files (sanitize keys for safe file paths)
-    while IFS=$'\t' read -r content_id title modified_at; do
-        local safe_key
-        safe_key=$(sanitize_key "$title")
-        echo "$content_id" >> "${codex_ids}.${safe_key}"
-        echo "$modified_at" >> "${codex_dates}.${safe_key}"
-    done < "$CODEX_INVENTORY"
-
-    # Process local files
-    while IFS=$'\t' read -r identifier filepath local_date; do
-        echo "$identifier" >> "$local_files"
-
-        local safe_key
-        safe_key=$(sanitize_key "$identifier")
-        local codex_id_file="${codex_ids}.${safe_key}"
-        local codex_date_file="${codex_dates}.${safe_key}"
-
-        if [ -f "$codex_id_file" ]; then
-            # File exists in Codex - check if update needed
-            local codex_id=$(cat "$codex_id_file")
-            local codex_date=$(cat "$codex_date_file")
-
-            local local_epoch=$(iso_to_epoch "$local_date")
-            local codex_epoch=$(iso_to_epoch "$codex_date")
-
-            if [ "$local_epoch" -gt "$codex_epoch" ]; then
-                # Local is newer - needs update
-                echo -e "${identifier}\t${filepath}\t${codex_id}\t${local_date}\t${codex_date}" >> "$TO_UPDATE"
-            else
-                # Unchanged
-                echo -e "${identifier}\t${filepath}\t${codex_id}" >> "$UNCHANGED"
-            fi
-        else
-            # New file
-            echo -e "${identifier}\t${filepath}\t${local_date}" >> "$TO_ADD"
-        fi
-    done < "$LOCAL_INVENTORY"
-
-    # Find files to delete (in Codex but not locally)
-    while IFS=$'\t' read -r content_id title modified_at; do
-        if ! grep -F -x -q "$title" "$local_files" 2>/dev/null; then
-            echo -e "${title}\t${content_id}" >> "$TO_DELETE"
-        fi
-    done < "$CODEX_INVENTORY"
-
-    # Cleanup temp files
-    rm -f ${codex_ids}.* ${codex_dates}.* "$local_files" "$codex_ids" "$codex_dates"
+    echo "$diff" | jq -r '.add[] | [.title, .path, .sha] | join("\t")' > "$TO_ADD"
+    echo "$diff" | jq -r '.update[] | [.title, .path, .sha] | join("\t")' > "$TO_UPDATE"
+    echo "$diff" | jq -r '.unchanged[] | [.title, .path, .id] | join("\t")' > "$UNCHANGED"
+    echo "$diff" | jq -r '.stale[] | [.title, .id] | join("\t")' > "$TO_CLEAN"
+    echo "$diff" | jq -r '.removed[] | [.title, .id] | join("\t")' > "$TO_DELETE"
 }
 
 # =============================================================================
@@ -516,6 +475,7 @@ print_diff_summary() {
     local add_count=$(wc -l < "$TO_ADD" | xargs)
     local update_count=$(wc -l < "$TO_UPDATE" | xargs)
     local delete_count=$(wc -l < "$TO_DELETE" | xargs)
+    local clean_count=$(wc -l < "$TO_CLEAN" | xargs)
     local unchanged_count=$(wc -l < "$UNCHANGED" | xargs)
 
     echo ""
@@ -527,18 +487,17 @@ print_diff_summary() {
     # Files to add
     if [ "$add_count" -gt 0 ]; then
         echo -e " ${GREEN}+ ADD${NC} (${add_count} files)"
-        while IFS=$'\t' read -r identifier filepath local_date; do
+        while IFS=$'\t' read -r identifier filepath sha; do
             echo -e "   ${GREEN}•${NC} ${identifier}"
         done < "$TO_ADD"
         echo ""
     fi
 
-    # Files to update
+    # Files whose content changed
     if [ "$update_count" -gt 0 ]; then
         echo -e " ${YELLOW}↻ UPDATE${NC} (${update_count} files)"
-        while IFS=$'\t' read -r identifier filepath codex_id local_date codex_date; do
+        while IFS=$'\t' read -r identifier filepath sha; do
             echo -e "   ${YELLOW}•${NC} ${identifier}"
-            echo -e "     local: ${local_date%T*} → codex: ${codex_date%T*}"
         done < "$TO_UPDATE"
         echo ""
     fi
@@ -556,6 +515,12 @@ print_diff_summary() {
         echo ""
     fi
 
+    # old versions and duplicates of files still present: removed after uploads
+    if [ "$clean_count" -gt 0 ]; then
+        echo -e " ${RED}✗ CLEAN UP${NC} (${clean_count} old versions or duplicates)"
+        echo ""
+    fi
+
     # Unchanged
     if [ "$unchanged_count" -gt 0 ]; then
         echo -e " ${CYAN}= UNCHANGED${NC} (${unchanged_count} files)"
@@ -567,7 +532,7 @@ print_diff_summary() {
 
     # Summary line
     local total=$((add_count + update_count + delete_count + unchanged_count))
-    echo -e "📊 ${BOLD}Summary:${NC} $total total | ${GREEN}+$add_count${NC} | ${YELLOW}↻$update_count${NC} | ${RED}-$delete_count${NC} | ${CYAN}=$unchanged_count${NC}"
+    echo -e "📊 ${BOLD}Summary:${NC} $total total | ${GREEN}+$add_count${NC} | ${YELLOW}↻$update_count${NC} | ${RED}-$delete_count${NC} | ${CYAN}=$unchanged_count${NC} | ${RED}✗$clean_count old${NC}"
     echo ""
 
     if [ "$DRY_RUN" = "true" ]; then
@@ -580,6 +545,11 @@ print_diff_summary() {
 # Step 5: Execute Sync
 # =============================================================================
 
+# delete one content record; echoes nothing, returns the api result
+delete_content() {
+    api_request -X DELETE "${API_BASE_URL}/v1/content/$1" > /dev/null 2>&1
+}
+
 execute_sync() {
     if [ "$DRY_RUN" = "true" ]; then
         log_info "Dry run mode - skipping sync"
@@ -591,12 +561,49 @@ execute_sync() {
     local delete_count=0
     local errors=0
 
-    # Delete files that no longer exist locally
+    # upload first, then delete: a changed doc is never missing from search
+    while IFS=$'\t' read -r identifier filepath sha; do
+        log_info "Updating: $identifier"
+        if upload_with_retry "$filepath" "$identifier" "$sha"; then
+            log_success "Updated: $identifier"
+            update_count=$((update_count + 1))
+        else
+            echo "$identifier" >> "$FAILED_TITLES"
+            errors=$((errors + 1))
+        fi
+    done < "$TO_UPDATE"
+
+    while IFS=$'\t' read -r identifier filepath sha; do
+        log_info "Adding: $identifier"
+        if upload_with_retry "$filepath" "$identifier" "$sha"; then
+            log_success "Added: $identifier"
+            add_count=$((add_count + 1))
+        else
+            errors=$((errors + 1))
+        fi
+    done < "$TO_ADD"
+
+    # old versions and duplicates; keep them for a title whose upload failed,
+    # so the doc stays searchable until the next run
+    while IFS=$'\t' read -r title content_id; do
+        if grep -F -x -q -- "$title" "$FAILED_TITLES"; then
+            log_warning "Keeping old version of $title (its upload failed)"
+            continue
+        fi
+        if delete_content "$content_id"; then
+            log_debug "Removed old version: $title ($content_id)"
+            delete_count=$((delete_count + 1))
+        else
+            log_error "Failed to remove old version: $title ($content_id)"
+            errors=$((errors + 1))
+        fi
+    done < "$TO_CLEAN"
+
+    # files that no longer exist locally
     if [ "$DELETE_REMOVED" = "true" ]; then
         while IFS=$'\t' read -r title content_id; do
             log_info "Deleting: $title"
-            if api_request -X DELETE \
-                "${API_BASE_URL}/v1/content/${content_id}" > /dev/null 2>&1; then
+            if delete_content "$content_id"; then
                 log_success "Deleted: $title"
                 delete_count=$((delete_count + 1))
             else
@@ -606,49 +613,6 @@ execute_sync() {
         done < "$TO_DELETE"
     fi
 
-    # Delete then re-upload updated files
-    while IFS=$'\t' read -r identifier filepath codex_id local_date codex_date; do
-        # Skip corrupted entries where identifier is a content_id or timestamp
-        if [[ "$identifier" =~ ^dc_[0-9a-f-]+$ ]] || [[ "$identifier" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]]; then
-            log_debug "Skipping corrupted update entry: $identifier"
-            continue
-        fi
-
-        # Skip if file doesn't exist
-        if [ ! -f "$filepath" ]; then
-            log_debug "Skipping update - file not found: $filepath"
-            continue
-        fi
-
-        log_info "Updating: $identifier"
-
-        # Delete existing
-        if ! api_request -X DELETE \
-            "${API_BASE_URL}/v1/content/${codex_id}" > /dev/null 2>&1; then
-            log_warning "Failed to delete existing: $identifier (continuing with upload)"
-        fi
-
-        # Upload new version with retry
-        if upload_with_retry "$filepath" "$identifier"; then
-            log_success "Updated: $identifier"
-            update_count=$((update_count + 1))
-        else
-            errors=$((errors + 1))
-        fi
-    done < "$TO_UPDATE"
-
-    # Upload new files
-    while IFS=$'\t' read -r identifier filepath local_date; do
-        log_info "Adding: $identifier"
-
-        if upload_with_retry "$filepath" "$identifier"; then
-            log_success "Added: $identifier"
-            add_count=$((add_count + 1))
-        else
-            errors=$((errors + 1))
-        fi
-    done < "$TO_ADD"
-
     # Print final summary
     echo ""
     echo -e "${BOLD}════════════════════════════════════════════════════════════${NC}"
@@ -657,7 +621,7 @@ execute_sync() {
     echo ""
     echo -e "  ${GREEN}Added:${NC}   $add_count files"
     echo -e "  ${YELLOW}Updated:${NC} $update_count files"
-    echo -e "  ${RED}Deleted:${NC} $delete_count files"
+    echo -e "  ${RED}Deleted:${NC} $delete_count records (removed files, old versions, duplicates)"
     if [ "$errors" -gt 0 ]; then
         echo -e "  ${RED}Errors:${NC}  $errors"
     fi
