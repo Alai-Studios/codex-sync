@@ -4,10 +4,10 @@ A GitHub Action that intelligently syncs files from your repository to a Spark C
 
 ## Features
 
-- **Smart diffing**: Compares files by name and modification date
-- **Minimal API calls**: Only uploads new/changed files
+- **Content diffing**: Compares each file's SHA-256 with the hash stored on its Codex record (`document_metadata.sha256`), so generated files and fresh checkouts don't look changed
+- **Minimal API calls**: Only uploads new or changed files; a run with no changes makes no writes
+- **Self-cleaning**: Removes old versions and duplicate records of a file after its new version uploads
 - **Dry run mode**: Preview changes before applying
-- **Git-aware**: Uses git commit timestamps for accurate change detection
 - **Multiple file types**: Supports PDF, Markdown, images, audio, and video
 
 ## Usage
@@ -28,8 +28,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0  # Required for git timestamps
 
       - uses: Alai-Studios/codex-sync@v1
         with:
@@ -62,7 +60,7 @@ jobs:
 | `api_base_url` | Spark API base URL | No | `https://api.spark.my.alaispark.app` |
 | `file_extensions` | Comma-separated file extensions to sync | No | `pdf,txt,md,mdx,png,jpg,jpeg,webp,gif,mp3,mp4` |
 | `dry_run` | Preview changes without applying | No | `false` |
-| `delete_removed` | Delete Codex files not in repo | No | `true` |
+| `delete_removed` | Delete Codex files not in repo (old versions of files still in the repo are always removed) | No | `true` |
 
 ## Outputs
 
@@ -88,16 +86,17 @@ The action prints a clear diff summary before syncing:
 
  ↻ UPDATE (1 file)
    • installation.md
-     local: 2025-12-30 → codex: 2025-12-15
 
  - DELETE (1 file)
    • deprecated-guide.md
+
+ ✗ CLEAN UP (1 old versions or duplicates)
 
  = UNCHANGED (5 files)
 
 ════════════════════════════════════════════════════════════
 
-📊 Summary: 9 total | +2 | ↻1 | -1 | =5
+📊 Summary: 9 total | +2 | ↻1 | -1 | =5 | ✗1 old
 ```
 
 ## Supported File Types
@@ -111,9 +110,12 @@ The action prints a clear diff summary before syncing:
 
 ## Requirements
 
-- **Git history**: Use `actions/checkout@v4` with `fetch-depth: 0` for accurate timestamps
 - **API permissions**: Service client needs `contents:write` permission on the organization
-- **Runner tools**: Requires `curl`, `jq`, and `git` (pre-installed on GitHub runners)
+- **Runner tools**: Requires `curl`, `jq` 1.6+, and `sha256sum` (pre-installed on GitHub runners)
+
+## Upgrading from v1.4 or earlier
+
+Records uploaded by earlier versions carry no hash, so the first run re-uploads every file once and removes the old records (including duplicates those versions left behind). Later runs only touch files whose content changed.
 
 ## Getting a Spark API Key
 
